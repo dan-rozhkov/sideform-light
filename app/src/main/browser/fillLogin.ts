@@ -40,6 +40,11 @@ export interface FillLoginDeps {
    * navigation counts as an effect of the submit: no fallback click, no retry.
    */
   isLoading?(): boolean;
+  /**
+   * Called with the password right before it is typed, so main can scrub it from a checkpoint journal.
+   * Never called for the username. The value stays in main.
+   */
+  registerTypedSecret?(value: string): void;
   /** Test seam: waits between submit checks. Default is a real timer. */
   sleep?(ms: number): Promise<void>;
 }
@@ -427,6 +432,8 @@ export async function fillLogin(rawArgs: unknown, deps: FillLoginDeps): Promise<
     // the retry included.)
     if (originOf(currentUrl()) !== origin) return false;
     try {
+      // Before the keystrokes: the journal records the step even if perform later errors.
+      if (kind === "password") deps.registerTypedSecret?.(text);
       const res = await deps.controller.perform({ operation: "TYPE_TEXT", index, text, snapshotId: id });
       if ("error" in res) return false;
     } catch {

@@ -941,6 +941,9 @@ Security rules (breaking one is a bug even when the feature works):
    `text` of one `perform` call. Never in a tool result, error, log line,
    IPC reply, window title, dialog text or analytics event. Captured
    passwords live in memory until the user answers the prompt.
+   The checkpoint journal records typed text, so `fillLogin` registers the
+   password (never the username) via `registerTypedSecret` and
+   `captureCheckpoint` is scrubbed in main (see "Checkpoint journal").
 2. `passwords:list` returns origin, username, label — never a password. The
    renderer sends a password in (`passwords:add` and `passwords:update`) and never gets it back; both answer `{ ok: true, id }` with the saved entry id only.
 3. Fill only into a page whose normalized origin (scheme, host, port)
@@ -998,6 +1001,15 @@ chars, else ignored; `releaseFixture` passes its token as is.
 The checkpoint holds secrets (cookies, storage of the listed origins; default is
 the base page's origin only). It is returned to the calling agent panel only,
 and the panel keeps it in memory; main never stores or logs it.
+
+**Saved passwords are scrubbed.** The journal records `fillLogin`'s typing as a
+`type` step. `src/main/browser/checkpointSecrets.ts` keeps a main-only set of
+typed secrets per controller (owned by that controller's `JournalOwners`,
+wired in `window.ts`); `captureCheckpoint` drops the first fixture step whose
+`text`/`value` equals one and every step after it, and returns
+`complete:false, gap:"secret"` with a note in `summary`. The set is cleared on
+`startJournal`, `stopJournal` and when the owner tab's journal is stopped.
+Tests: `checkpointSecrets`, `fillLogin`.
 
 Ownership: because the controller is shared, `src/main/journalOwners.ts`
 (pure, tested) maps token -> owner webContents id. A start from a sender B while a

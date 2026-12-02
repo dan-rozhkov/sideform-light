@@ -40,6 +40,13 @@ function isPageChanging(command: string, args: unknown): boolean {
   return true;
 }
 
+/** The slice of `CheckpointSecrets` the journal drives (checkpointSecrets.ts). */
+export interface JournalSecrets {
+  register(value: string): void;
+  clear(): void;
+  values(): ReadonlySet<string>;
+}
+
 export class JournalOwners {
   // At most one journal is live: a second start replaces it in the controller.
   private current: { token: string; owner: number; startedAt: number } | null = null;
@@ -47,6 +54,9 @@ export class JournalOwners {
   constructor(
     private readonly controller: JournalController,
     private readonly now: () => number = Date.now,
+    /** Typed saved-login secrets: cleared whenever a journal starts or ends, scrubbed from every capture. */
+    private readonly secrets?: JournalSecrets,
+    private readonly scrub: (result: unknown, secrets: ReadonlySet<string>) => unknown = (r) => r,
   ) {}
 
   /**
@@ -63,6 +73,7 @@ export class JournalOwners {
       this.controller.stopJournal(cur.token);
       this.current = null;
     }
+    this.secrets?.clear();
     const token = this.controller.startJournal(origins ? { origins } : undefined);
     this.current = { token, owner: sender, startedAt: this.now() };
     return token;
@@ -79,12 +90,14 @@ export class JournalOwners {
     if (!cur || cur.owner === sender || !isLive(cur.owner)) return;
     if (!isPageChanging(command, args)) return;
     this.current = null;
+    this.secrets?.clear();
     this.controller.stopJournal(cur.token);
   }
 
   stop(sender: number, token: string | undefined): boolean {
     if (token === undefined || !this.owns(sender, token)) return false;
     this.current = null;
+    this.secrets?.clear();
     return this.controller.stopJournal(token);
   }
 
@@ -92,7 +105,19 @@ export class JournalOwners {
     if (token === undefined || !this.owns(sender, token)) {
       return { ok: false, error: ERR_NO_JOURNAL };
     }
-    return this.controller.captureCheckpoint(token);
+    // Snapshot first: a stop/start/beforeCommand during the await clears the live registry,
+    // and the capture must still scrub what was registered when it began.
+    const secrets = this.secrets;
+    const atStart = secrets ? new Set(secrets.values()) : null;
+    const result = await this.controller.captureCheckpoint(token);
+    if (!secrets || !atStart) return result;
+    for (const v of secrets.values()) atStart.add(v); // registered meanwhile: over-scrubbing is fine
+    return this.scrub(result, atStart);
+  }
+
+  /** `fillLogin` hook: remember a typed secret so a later capture drops it. */
+  registerTypedSecret(value: string): void {
+    this.secrets?.register(value);
   }
 
   /** Reload/crash/close of an editor tab: stop only the journal it owns. */
@@ -100,6 +125,7 @@ export class JournalOwners {
     const cur = this.current;
     if (!cur || cur.owner !== sender) return;
     this.current = null;
+    this.secrets?.clear();
     this.controller.stopJournal(cur.token);
   }
 

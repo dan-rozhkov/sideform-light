@@ -66,6 +66,7 @@ const FIXTURE_RELEASE_DRAIN_MS = 30_000;
 import { AGENT_PANEL_SETTINGS_FILE, readAgentPanelSettings, writeAgentPanelSettings } from "./agentPanelSettings";
 import { isRecord, parseJournalOrigins, parseToken, rawToken } from "./checkpointArgs";
 import { JournalOwners } from "./journalOwners";
+import { createCheckpointSecrets, scrubCheckpointSecrets } from "./browser/checkpointSecrets";
 import { FixtureOwners } from "./fixtureOwners";
 import { isBrowserOwner as isBrowserOwnerId, isOrphaningEvent } from "./orphanRelease";
 import { PANEL_SENDER_GRACE_MS, flushThenClose, panelSenders, pendingCloseFlushes } from "./panelSenders";
@@ -193,6 +194,10 @@ function ensureChatIpc(): void {
     ipcMain.removeHandler("chats:delete");
   });
 }
+
+/** A JournalOwners that scrubs typed saved-login secrets from captured checkpoints (one registry per controller). */
+const makeJournalOwners = (controller: BrowserController): JournalOwners =>
+  new JournalOwners(controller, Date.now, createCheckpointSecrets(), scrubCheckpointSecrets);
 
 const partitionPool = new PartitionPool(undefined, Number(process.env.SIDEFORM_LIGHT_SESSION_SLOT_WAIT_MS) || undefined);
 
@@ -1975,7 +1980,7 @@ export function createMainWindow(
     });
   const browserController = makeController(browserTarget);
 
-  const journalOwners = new JournalOwners(browserController);
+  const journalOwners = makeJournalOwners(browserController);
 
   // Browser tools menu honesty. A fixture's `emulate` and the user's Viewport
   // menu both drive Emulation.* on the same tab; releasing the fixture clears
@@ -2050,7 +2055,7 @@ export function createMainWindow(
     }
     const router = new FetchRouter();
     const controller = makeController(makeBrowserTarget(id, ses, router));
-    return { ses, router, controller, journal: new JournalOwners(controller) };
+    return { ses, router, controller, journal: makeJournalOwners(controller) };
   };
   // The session starts with a copy of the shared profile's cookies (memory only, wiped at
   // the end). Runs inside `sessions.acquire` before any command enters the session, so the
@@ -2270,6 +2275,7 @@ export function createMainWindow(
           return await fillLogin(payload.args, {
             controller,
             store: loginServices.credentialStore,
+            registerTypedSecret: (v) => journal.registerTypedSecret(v),
             // A destroyed webContents throws: null / false, so fillLogin keeps to its fixed results.
             getUrl: () => {
               try {

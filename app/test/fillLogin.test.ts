@@ -251,6 +251,29 @@ describe("fillLogin", () => {
     noSecret(result);
   });
 
+  it("registers only the password as a typed secret, before it is typed", async () => {
+    const { deps, performCalls } = setup(loginForm());
+    const registered: string[] = [];
+    const seenAtType: number[] = [];
+    const wrapped = {
+      ...deps,
+      registerTypedSecret: (v: string) => {
+        registered.push(v);
+        seenAtType.push(performCalls.length);
+      },
+    };
+    await fillLogin({}, wrapped);
+    expect(registered).toEqual([PASSWORD]);
+    expect(seenAtType).toEqual([1]);
+  });
+
+  it("does not register a secret when the page is not the saved origin", async () => {
+    const { deps } = setup(loginForm());
+    const registered: string[] = [];
+    await fillLogin({}, { ...deps, getUrl: () => "https://evil.test/login", registerTypedSecret: (v) => void registered.push(v) });
+    expect(registered).toEqual([]);
+  });
+
   it("submit presses Enter in the last filled field", async () => {
     const { deps, actCalls } = setup(loginForm());
     const result = await fillLogin({ submit: true }, deps);
