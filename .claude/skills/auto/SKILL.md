@@ -79,8 +79,7 @@ cd $W/sideform-light/app && npm run test:e2e > $SCRATCH/app-e2e.txt 2>&1; echo "
 
 ### 6. Commit + push в main (делаешь ты, основной агент)
 - `git -C $W/sideform-light status --short`, стейджи **перечислением путей**, никогда `-A`/`.`. Не коммить одноразовые спеки/конфиги для скриншотов.
-- Осмысленное commit-сообщение в стиле репо (`feat(ui): …`, `fix(app): …`, `docs: …`), заканчивающееся строкой:
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
+- Осмысленное commit-сообщение в стиле репо (`feat(ui): …`, `fix(app): …`, `docs: …`). Без строк `Co-Authored-By: Claude …` и `Generated with Claude Code`: в коммитах и PR нет самоатрибуции.
 - `git fetch origin`, затем `git rebase origin/main` **отдельной командой**. Проверь код возврата и что `git status` не показывает «rebasing». Если main сдвинулся — снова шаг 5.
 - Пуш: `git merge-base --is-ancestor origin/main HEAD && git push origin HEAD:main`. Без force push.
 - Задет тул-контракт — сначала то же самое в бэкенде (`HEAD:main` в его `origin`), потом sideform-light.
