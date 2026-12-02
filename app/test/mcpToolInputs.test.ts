@@ -26,6 +26,25 @@ describe("start_task input", () => {
   });
 });
 
+describe("start_task schema", () => {
+  const ok = { type: "object", properties: { a: { type: "string" } } };
+  it("accepts a plain object schema with a root type", () => {
+    expect(parseStartTask({ prompt: "x", schema: ok })).toEqual({ ok: true, value: { op: "start", prompt: "x", schema: ok } });
+  });
+  it("rejects non-objects, a missing root type, too long and too deep schemas", () => {
+    for (const schema of ["s", 1, null, [], { properties: {} }, { type: 5 }]) expect(parseStartTask({ prompt: "x", schema }).ok).toBe(false);
+    expect(parseStartTask({ prompt: "x", schema: { type: "object", description: "x".repeat(16_000) } }).ok).toBe(false);
+    expect(parseStartTask({ prompt: "x", schema: { type: "object", description: "x".repeat(15_900) } }).ok).toBe(true);
+    const nest = (n: number) => {
+      let v: Record<string, unknown> = { type: "string" };
+      for (let i = 0; i < n; i += 1) v = { type: "object", properties: { a: v } };
+      return v;
+    };
+    expect(parseStartTask({ prompt: "x", schema: nest(9) }).ok).toBe(true); // depth 18
+    expect(parseStartTask({ prompt: "x", schema: nest(11) }).ok).toBe(false); // depth 22
+  });
+});
+
 describe("taskId", () => {
   it("must match ^[A-Za-z0-9_-]{1,128}$ in every tool that takes it", () => {
     const good = "tab-1761400000000-3";

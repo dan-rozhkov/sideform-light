@@ -15,7 +15,7 @@ export interface McpMemorySnapshot {
 }
 
 export type McpPanelRequest =
-  | { op: "start"; prompt: string; title?: string }
+  | { op: "start"; prompt: string; title?: string; schema?: Record<string, unknown> }
   | { op: "get"; taskId: string }
   | { op: "answer"; taskId: string; answers: McpAnswer[] }
   | { op: "message"; taskId: string; text: string }
@@ -42,6 +42,10 @@ export interface TaskState {
   question?: { questions: unknown[] };
   /** Last assistant text, when done. */
   result?: string;
+  /** When done and the task was started with a `schema`: the final answer's JSON value, only when it matches the schema. */
+  resultJson?: unknown;
+  /** When done with a `schema` but the answer is not valid JSON or does not match: why. */
+  resultJsonError?: string;
   /** When error. */
   error?: string;
   traces: TaskTrace[];

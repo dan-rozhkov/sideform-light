@@ -14,6 +14,8 @@ export const MAX_LIST_LIMIT = 100;
 export const DEFAULT_LIST_LIMIT = 20;
 export const MAX_WAIT_SECONDS = 55;
 export const MAX_MEMORY_TEXT_CHARS = 600;
+export const MAX_SCHEMA_CHARS = 16_000;
+export const MAX_SCHEMA_DEPTH = 20;
 
 export type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
 const bad = (error: string): { ok: false; error: string } => ({ ok: false, error });
@@ -63,6 +65,33 @@ export function parseAnswers(raw: unknown): Parsed<McpAnswer[]> {
   return { ok: true, value: out };
 }
 
+/** Nesting depth of a JSON value: a scalar is 0, an object or array is 1 + its deepest child. Stops early past `limit`. */
+function jsonDepth(v: unknown, limit: number, depth = 0): number {
+  if (typeof v !== "object" || v === null) return depth;
+  let max = depth + 1;
+  if (max > limit) return max;
+  for (const child of Array.isArray(v) ? v : Object.values(v)) {
+    max = Math.max(max, jsonDepth(child, limit, depth + 1));
+    if (max > limit) return max;
+  }
+  return max;
+}
+
+function parseSchema(raw: unknown): Parsed<Record<string, unknown>> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return bad("schema must be a JSON Schema object.");
+  if (jsonDepth(raw, MAX_SCHEMA_DEPTH) > MAX_SCHEMA_DEPTH) return bad(`schema is nested too deep (at most ${MAX_SCHEMA_DEPTH} levels).`);
+  let text: string;
+  try {
+    text = JSON.stringify(raw);
+  } catch {
+    return bad("schema must be plain JSON.");
+  }
+  if (text.length > MAX_SCHEMA_CHARS) return bad(`schema is too long (at most ${MAX_SCHEMA_CHARS} characters when serialized).`);
+  const root = raw as Record<string, unknown>;
+  if (root.type === undefined || (typeof root.type !== "string" && !Array.isArray(root.type))) return bad('schema must have a root "type" (for example "object").');
+  return { ok: true, value: root };
+}
+
 export function parseStartTask(args: Record<string, unknown>): Parsed<Extract<McpPanelRequest, { op: "start" }>> {
   const prompt = textOf(args.prompt, "prompt", MAX_PROMPT_CHARS);
   if (!prompt.ok) return prompt;
@@ -70,6 +99,11 @@ export function parseStartTask(args: Record<string, unknown>): Parsed<Extract<Mc
   if (args.title !== undefined) {
     if (typeof args.title !== "string" || args.title.length > MAX_TITLE_CHARS) return bad(`title must be a string of at most ${MAX_TITLE_CHARS} characters.`);
     if (args.title.trim().length > 0) req.title = args.title;
+  }
+  if (args.schema !== undefined) {
+    const schema = parseSchema(args.schema);
+    if (!schema.ok) return schema;
+    req.schema = schema.value;
   }
   return { ok: true, value: req };
 }

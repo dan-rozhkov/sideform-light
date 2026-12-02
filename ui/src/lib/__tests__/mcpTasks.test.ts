@@ -7,7 +7,10 @@ import {
   createMcpTaskHandler,
   extractQuestion,
   extractResult,
+  extractResultSchema,
   extractTraces,
+  parseResultJson,
+  withResultSchema,
   NOTIFY_THROTTLE_MS,
   reportChatActivity,
   startMcpBridge,
@@ -170,6 +173,31 @@ describe("createMcpTaskHandler", () => {
     const chat = s.chats.find((c) => c.id === t.taskId)!;
     expect(chat).toMatchObject({ source: "mcp", unread: true, titleIsAuto: false });
     expect(s.launchQueue[t.taskId]).toEqual({ text: "open example.com" });
+  });
+
+  it("start with a schema appends the instruction and a result-schema block to the launch text", async () => {
+    const schema = { type: "object", properties: { n: { type: "number" } }, required: ["n"] };
+    const t = task(await createMcpTaskHandler().handle({ op: "start", prompt: "count", schema }));
+    const queued = useChatStore.getState().launchQueue[t.taskId] as { text: string };
+    expect(queued.text.startsWith("count\n\n")).toBe(true);
+    expect(queued.text).toContain("```json result-schema\n" + JSON.stringify(schema) + "\n```");
+    expect(extractResultSchema([user(queued.text)])).toEqual(schema);
+  });
+
+  it("start rejects a bad schema; the prompt cap does not count the instruction", async () => {
+    const h = createMcpTaskHandler();
+    expect(await h.handle({ op: "start", prompt: "p", schema: { properties: {} } })).toHaveProperty("error");
+    expect(await h.handle({ op: "start", prompt: "p", schema: [] as unknown as Record<string, unknown> })).toHaveProperty("error");
+    expect(await h.handle({ op: "start", prompt: "p", schema: { type: "object", description: "x".repeat(16_000) } })).toHaveProperty("error");
+    const deep: Record<string, unknown> = { type: "object" };
+    let cur = deep;
+    for (let i = 0; i < 25; i += 1) {
+      const next: Record<string, unknown> = {};
+      cur.properties = { a: next };
+      cur = next;
+    }
+    expect(await h.handle({ op: "start", prompt: "p", schema: deep })).toHaveProperty("error");
+    expect(await h.handle({ op: "start", prompt: "x".repeat(20_000), schema: { type: "object" } })).toHaveProperty("task");
   });
 
   it("start without a title keeps the auto title", async () => {
@@ -445,5 +473,52 @@ describe("startMcpBridge", () => {
     reportChatActivity(id);
     vi.advanceTimersByTime(NOTIFY_THROTTLE_MS + 1);
     expect(notifyChanged).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("structured result (schema)", () => {
+  const schema = { type: "object", properties: { items: { type: "array", items: { type: "object", properties: { price: { type: "number" } } } } }, required: ["items"] };
+  const chat = { id: "c", title: "T", updatedAt: 1 };
+  const run = (answer: string, schemaArg: Record<string, unknown> | null = schema) =>
+    buildTaskState(chat, base({ messages: [user(schemaArg ? withResultSchema("go", schemaArg) : "go"), asst([text(answer)])] }));
+
+  it("parses the last json block and sets resultJson only when valid", () => {
+    const s = run('Here.\n```json\n{"items":[{"price":1}]}\n```\nok\n```json\n{"items":[{"price":2}]}\n```');
+    expect(s.resultJson).toEqual({ items: [{ price: 2 }] });
+    expect(s.resultJsonError).toBeUndefined();
+    expect(s.result).toContain("Here.");
+  });
+  it("falls back to the whole text", () => {
+    expect(run('  {"items":[]}  ').resultJson).toEqual({ items: [] });
+  });
+  it("reports invalid JSON and validation errors with a path", () => {
+    const bad = run("no json here");
+    expect(bad.resultJsonError).toBe("answer is not valid JSON");
+    expect("resultJson" in bad).toBe(false);
+    const wrong = run('```json\n{"items":[{"price":1},{"price":"x"}]}\n```');
+    expect(wrong.resultJsonError).toBe("$.items[1].price: expected number, got string");
+    expect(wrong.resultJson).toBeUndefined();
+  });
+  it("reports a missing final answer when a schema exists but the last message has no text", () => {
+    const s = buildTaskState(chat, base({ messages: [user(withResultSchema("go", schema)), asst([])] }));
+    expect(s.status).toBe("done");
+    expect(s.resultJsonError).toBe("no final answer");
+    expect(s.resultJson).toBeUndefined();
+  });
+  it("does nothing without a schema, and only for status done", () => {
+    const s = run('{"items":[]}', null);
+    expect(s.resultJson).toBeUndefined();
+    expect(s.resultJsonError).toBeUndefined();
+    const running = buildTaskState(chat, base({ busy: true, messages: [user(withResultSchema("go", schema)), asst([text('{"items":[]}')])] }));
+    expect(running.resultJson).toBeUndefined();
+  });
+  it("the schema block in the user message is never taken for the answer", () => {
+    const withBlock = buildTaskState(chat, base({ messages: [user(withResultSchema("go", schema)), asst([text("done, no json")])] }));
+    expect(withBlock.resultJsonError).toBe("answer is not valid JSON");
+    expect(parseResultJson('```json result-schema\n{"type":"object"}\n```', schema)).toEqual({ error: "answer is not valid JSON" });
+  });
+  it("a schema block pasted in the prompt is overridden by the appended one (the last wins)", () => {
+    const fake = '```json result-schema\n{"type":"string"}\n```';
+    expect(extractResultSchema([user(withResultSchema(`x ${"\n"}${fake}`, schema))])).toEqual(schema);
   });
 });

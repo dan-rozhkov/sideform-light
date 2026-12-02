@@ -5,6 +5,7 @@
 import type { UIMessage } from "ai";
 import { findPendingAskUser, hasPendingAskUser } from "@/components/chat/pendingAskUser";
 import { applyMemoryOperations, fetchAgentMemory, type MemoryOperation } from "@/lib/agentMemoryApi";
+import { validateJsonSchemaLite } from "@/lib/jsonSchemaLite";
 import { takeInitialMessages } from "@/lib/chats/desktopChatPersistence";
 import type { McpPanelReply, McpPanelRequest, TaskState, TaskStatus, TaskTrace } from "@/lib/mcpTypes";
 import { isMcpTaskChat, useChatStore, type ChatSummary } from "@/store/chatStore";
@@ -14,6 +15,8 @@ export const MAX_ACTIVE_SCHEDULE_CHATS = 3;
 export const MAX_PROMPT_CHARS = 20_000;
 export const MAX_TITLE_CHARS = 200;
 export const MAX_ANSWERS = 50;
+export const MAX_SCHEMA_CHARS = 16_000;
+export const MAX_SCHEMA_DEPTH = 20;
 export const MAX_MEMORY_TEXT_CHARS = 600;
 export const MAX_MEMORY_OPERATIONS = 20;
 const TASK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -76,6 +79,88 @@ export function extractResult(messages: UIMessage[]): string | undefined {
     .join("")
     .trim();
   return text || undefined;
+}
+
+const SCHEMA_FENCE_RE = /```json result-schema\n([\s\S]*?)\n```/g;
+const JSON_FENCE_RE = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
+
+function jsonDepth(v: unknown, limit: number, depth = 0): number {
+  if (typeof v !== "object" || v === null) return depth;
+  let max = depth + 1;
+  if (max > limit) return max;
+  for (const child of Array.isArray(v) ? v : Object.values(v)) {
+    max = Math.max(max, jsonDepth(child, limit, depth + 1));
+    if (max > limit) return max;
+  }
+  return max;
+}
+
+/** Same limits as main's `parseStartTask`: plain object, <= 16000 serialized chars, depth <= 20, root has `type`. */
+export function validateResultSchema(schema: unknown): string | undefined {
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return "Schema must be a JSON Schema object";
+  if (jsonDepth(schema, MAX_SCHEMA_DEPTH) > MAX_SCHEMA_DEPTH) return `Schema is nested too deep (at most ${MAX_SCHEMA_DEPTH} levels)`;
+  let text: string;
+  try {
+    text = JSON.stringify(schema);
+  } catch {
+    return "Schema must be plain JSON";
+  }
+  if (text.length > MAX_SCHEMA_CHARS) return `Schema is too long (at most ${MAX_SCHEMA_CHARS} characters)`;
+  const type = (schema as { type?: unknown }).type;
+  if (typeof type !== "string" && !Array.isArray(type)) return 'Schema needs a root "type"';
+  return undefined;
+}
+
+/**
+ * The launch text of a task with a result schema: the prompt, then the instruction and the schema in a fence
+ * tagged `json result-schema` (single-line JSON, so no line of it can close the fence). The answer is read only
+ * from the final assistant message, never from this user message.
+ */
+export function withResultSchema(prompt: string, schema: Record<string, unknown>): string {
+  return (
+    `${prompt}\n\n` +
+    "When you are done, end your final answer with exactly one fenced ```json block that holds a single JSON value matching the JSON Schema below. " +
+    "Put nothing after that block. The schema is given in the fenced block tagged `json result-schema`; do not repeat it.\n\n" +
+    "```json result-schema\n" +
+    JSON.stringify(schema) +
+    "\n```"
+  );
+}
+
+function userText(message: UIMessage): string {
+  return message.parts
+    .filter((p): p is { type: "text"; text: string } => p.type === "text" && typeof (p as { text?: unknown }).text === "string")
+    .map((p) => p.text)
+    .join("");
+}
+
+/** The result schema embedded in the FIRST user message by `withResultSchema` (the last tagged block of it), if valid. */
+export function extractResultSchema(messages: UIMessage[]): Record<string, unknown> | undefined {
+  const first = messages.find((m) => m.role === "user");
+  if (!first) return undefined;
+  const blocks = [...userText(first).matchAll(SCHEMA_FENCE_RE)];
+  const raw = blocks.at(-1)?.[1];
+  if (raw === undefined) return undefined;
+  try {
+    const schema: unknown = JSON.parse(raw);
+    return validateResultSchema(schema) === undefined ? (schema as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Parse the final answer: the last ```json fenced block, else the whole trimmed text; validate against the schema. */
+export function parseResultJson(text: string, schema: Record<string, unknown>): { value: unknown } | { error: string } {
+  const blocks = [...text.matchAll(JSON_FENCE_RE)];
+  const candidate = (blocks.length > 0 ? blocks[blocks.length - 1][1] : text).trim();
+  let value: unknown;
+  try {
+    value = JSON.parse(candidate);
+  } catch {
+    return { error: "answer is not valid JSON" };
+  }
+  const checked = validateJsonSchemaLite(value, schema);
+  return checked.ok ? { value } : { error: checked.error };
 }
 
 /** The questions of the pending ask_user, as the form shows them. */
@@ -149,7 +234,17 @@ export function buildTaskState(
   }
   if (status === "done") {
     const result = extractResult(input.messages);
-    if (result !== undefined) state.result = result;
+    if (result !== undefined) {
+      state.result = result;
+      const schema = extractResultSchema(input.messages);
+      if (schema) {
+        const parsed = parseResultJson(result, schema);
+        if ("error" in parsed) state.resultJsonError = parsed.error;
+        else state.resultJson = parsed.value;
+      }
+    } else if (extractResultSchema(input.messages)) {
+      state.resultJsonError = "no final answer";
+    }
   }
   if (status === "error") state.error = input.error;
   return state;
@@ -211,6 +306,10 @@ export function createMcpTaskHandler(): McpTaskHandler {
     if (req.title !== undefined && (typeof req.title !== "string" || req.title.length > MAX_TITLE_CHARS)) {
       return { error: `Title must be at most ${MAX_TITLE_CHARS} characters` };
     }
+    if (req.schema !== undefined) {
+      const schemaError = validateResultSchema(req.schema);
+      if (schemaError) return { error: schemaError };
+    }
     // Count and create in one synchronous step: two concurrent starts cannot both pass the cap.
     const active = mcpChats().filter((c) => isOpen(statusOf(c))).length;
     if (active >= MAX_ACTIVE_MCP_TASKS) {
@@ -220,7 +319,7 @@ export function createMcpTaskHandler(): McpTaskHandler {
     const id = s.createChat({ activate: false, source: "mcp" });
     const title = req.title?.trim();
     if (title) s.setChatTitle(id, title);
-    s.queueLaunchPayload(id, { text: prompt });
+    s.queueLaunchPayload(id, { text: req.schema === undefined ? prompt : withResultSchema(prompt, req.schema) });
     s.markChatUnread(id);
     known.add(id);
     const chat = store().chats.find((c) => c.id === id)!;

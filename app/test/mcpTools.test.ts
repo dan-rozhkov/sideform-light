@@ -25,6 +25,14 @@ describe("tool manifest", () => {
     for (const word of ["websites", "saved", "isolated", "question", "get_task", "waitSeconds", "answer_question"]) expect(start.toLowerCase()).toContain(word.toLowerCase());
     expect(MCP_TOOL_MANIFEST[1].description).toContain("waitSeconds");
   });
+  it("start_task documents schema, get_task documents resultJson", () => {
+    const start = MCP_TOOL_MANIFEST[0];
+    expect((start.inputSchema as { properties: Record<string, unknown> }).properties).toHaveProperty("schema");
+    expect(start.description).toContain("schema");
+    expect(start.description).toContain("resultJson");
+    expect(MCP_TOOL_MANIFEST[1].description).toContain("resultJson");
+    expect(MCP_TOOL_MANIFEST[1].description).toContain("resultJsonError");
+  });
   it("required fields match the contract", () => {
     const req = (n: string) => (MCP_TOOL_MANIFEST.find((t) => t.name === n)!.inputSchema as { required?: string[] }).required;
     expect(req("start_task")).toEqual(["prompt"]);
@@ -51,6 +59,16 @@ describe("tool manifest", () => {
 });
 
 describe("dispatcher", () => {
+  it("start_task passes a valid schema to the panel and rejects a bad one before asking", async () => {
+    const p = panel({ task: { ...task, status: "running" } });
+    const call = createToolDispatcher({ panel: p });
+    const schema = { type: "object" };
+    await call("start_task", { prompt: "x", schema });
+    expect(p.request).toHaveBeenCalledWith({ op: "start", prompt: "x", schema });
+    p.request.mockClear();
+    expect((await call("start_task", { prompt: "x", schema: { properties: {} } })).isError).toBe(true);
+    expect(p.request).not.toHaveBeenCalled();
+  });
   it("start_task: validates first, asks the panel, returns { taskId, status } as JSON text", async () => {
     const p = panel({ task: { ...task, status: "running" } });
     const call = createToolDispatcher({ panel: p });

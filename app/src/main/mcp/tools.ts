@@ -8,6 +8,8 @@ import {
   MAX_LIST_LIMIT,
   MAX_MEMORY_TEXT_CHARS,
   MAX_PROMPT_CHARS,
+  MAX_SCHEMA_CHARS,
+  MAX_SCHEMA_DEPTH,
   MAX_TEXT_CHARS,
   MAX_TITLE_CHARS,
   MAX_WAIT_SECONDS,
@@ -47,12 +49,20 @@ export const MCP_TOOL_MANIFEST: ToolManifestEntry[] = [
       `Give a task in plain words to the Sideform Light agent and return at once with a taskId. ${WHAT_IT_DOES} ` +
       "Describe the goal and what you want back (for example: \"Open example.com/pricing, sign in with the saved login, and list the plan names and prices\"). " +
       "The task runs in the background as a chat the person can open in the app. The agent may ask a question when it needs information or a choice: then the status becomes needs_answer. " +
-      "Poll get_task with waitSeconds until the status is done, and answer questions with answer_question. At most 3 tasks started over MCP run at the same time.",
+      "Poll get_task with waitSeconds until the status is done, and answer questions with answer_question. " +
+      "Pass schema (a JSON Schema) to get the final answer back as validated JSON in resultJson. At most 3 tasks started over MCP run at the same time.",
     inputSchema: {
       type: "object",
       properties: {
         prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT_CHARS, description: "The task, in plain words." },
         title: { type: "string", maxLength: MAX_TITLE_CHARS, description: "Optional short title for the chat list." },
+        schema: {
+          type: "object",
+          description:
+            `Optional JSON Schema for the final answer (root needs a "type"; at most ${MAX_SCHEMA_CHARS} characters serialized, ${MAX_SCHEMA_DEPTH} levels deep). ` +
+            "Supported keywords: type, properties, required, additionalProperties, items, enum, const, minLength, maxLength, minimum, maximum, minItems, maxItems, anyOf. " +
+            "get_task then returns resultJson (the parsed answer) when the answer matches, or resultJsonError when it does not.",
+        },
       },
       required: ["prompt"],
       additionalProperties: false,
@@ -63,7 +73,7 @@ export const MCP_TOOL_MANIFEST: ToolManifestEntry[] = [
     name: "get_task",
     title: "Get a task's state",
     description:
-      "Return the state of a task: status (running, needs_answer, done, stopped or error), the pending question when status is needs_answer, the final result text when done, the error text when error, " +
+      "Return the state of a task: status (running, needs_answer, done, stopped or error), the pending question when status is needs_answer, the final result text when done, resultJson (the parsed final answer) or resultJsonError (why it could not be used) when done and the task was started with a schema, the error text when error, " +
       "and traces (saved browser run recordings that the person can open in the app; empty when no browser run was recorded, as when the person set Sideform Light to record traces for QA tests only). " +
       `Pass waitSeconds (0 to ${MAX_WAIT_SECONDS}) to hold the call until the status leaves running or the time is up, instead of polling in a tight loop. ` +
       "If the status is still running after the wait, call get_task again. When status is needs_answer, reply with answer_question.",
