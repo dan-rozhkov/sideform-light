@@ -2094,6 +2094,8 @@ export function createMainWindow(
     runBoundary.forget(id);
     let clean = await (s.ctx.tabsClosed ?? closeTabsAndWait(id));
     closedRequests.delete(id);
+    // Only after the tabs are gone: a command stuck past the drain timeout still runs with the values.
+    controller.clearSecretValues();
     if (!clean) console.error("browser session: tabs were not destroyed in time");
     const steps: [string, () => Promise<unknown>][] = [
       ["closeAllConnections", () => ses.closeAllConnections()],
@@ -2146,6 +2148,8 @@ export function createMainWindow(
     if (panelId === null) return;
     releaseOwnedFixture(panelId);
     journalOwners.stopOwnedBy(panelId);
+    // A reloaded panel is a new chat: the passwords the old one filled stop being hidden in the shared browser.
+    browserController.clearSecretValues();
     closeSessionsOwnedBy(panelId, gone);
   };
   agentPanelView.webContents.on("render-process-gone", () => {
@@ -2275,7 +2279,11 @@ export function createMainWindow(
           return await fillLogin(payload.args, {
             controller,
             store: loginServices.credentialStore,
-            registerTypedSecret: (v) => journal.registerTypedSecret(v),
+            registerTypedSecret: (v, origins) => {
+              journal.registerTypedSecret(v);
+              // The controller hides it from now on: snapshot, read, screenshots, results, a typed trace step.
+              for (const origin of origins) controller.addSecretValues([v], { origin });
+            },
             // A destroyed webContents throws: null / false, so fillLogin keeps to its fixed results.
             getUrl: () => {
               try {

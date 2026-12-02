@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  secretOrigins,
   fillLogin,
   parseFillLoginArgs,
   pickFromSnapshot,
@@ -254,16 +255,19 @@ describe("fillLogin", () => {
   it("registers only the password as a typed secret, before it is typed", async () => {
     const { deps, performCalls } = setup(loginForm());
     const registered: string[] = [];
+    const origins: string[] = [];
     const seenAtType: number[] = [];
     const wrapped = {
       ...deps,
-      registerTypedSecret: (v: string) => {
+      registerTypedSecret: (v: string, o: string[]) => {
         registered.push(v);
+        origins.push(...o);
         seenAtType.push(performCalls.length);
       },
     };
     await fillLogin({}, wrapped);
     expect(registered).toEqual([PASSWORD]);
+    expect(origins).toEqual(["https://www.example.com", "https://example.com"]);
     expect(seenAtType).toEqual([1]);
   });
 
@@ -1078,5 +1082,16 @@ describe("fillLogin", () => {
     const badSpy = vi.spyOn(bad.store, "markUsed");
     await fillLogin({}, bad.deps);
     expect(badSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("secretOrigins", () => {
+  it("gives the exact origin and its www / bare twin, port kept", () => {
+    expect(secretOrigins("https://www.example.com/login", "https://example.com")).toEqual(["https://www.example.com", "https://example.com"]);
+    expect(secretOrigins("http://example.com:8080/a", "http://example.com:8080")).toEqual(["http://example.com:8080", "http://www.example.com:8080"]);
+  });
+  it("falls back to the login origin when the url does not parse", () => {
+    expect(secretOrigins(null, "https://example.com")).toEqual(["https://example.com"]);
+    expect(secretOrigins("about:blank", "https://example.com")).toEqual(["https://example.com"]);
   });
 });

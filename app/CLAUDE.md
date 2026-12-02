@@ -944,6 +944,15 @@ Security rules (breaking one is a bug even when the feature works):
    The checkpoint journal records typed text, so `fillLogin` registers the
    password (never the username) via `registerTypedSecret` and
    `captureCheckpoint` is scrubbed in main (see "Checkpoint journal").
+   The same hook calls `controller.addSecretValues([password], { origin })`
+   for the tab's exact origin and its www / bare-domain twin:
+   the controller then replaces the value with `[secret]` in every result and
+   error, hides any field of that origin holding it (snapshot, screenshots,
+   capture, assert) and marks a typed step with it secret in the trace.
+   `teardownSession` calls `clearSecretValues()` after the tabs are gone; the
+   window's shared controller clears them when the agent panel reloads or
+   crashes (`releasePanelOrphans`). The controller ignores values under 4
+   characters: such a password is not hidden.
 2. `passwords:list` returns origin, username, label — never a password. The
    renderer sends a password in (`passwords:add` and `passwords:update`) and never gets it back; both answer `{ ok: true, id }` with the saved entry id only.
 3. Fill only into a page whose normalized origin (scheme, host, port)

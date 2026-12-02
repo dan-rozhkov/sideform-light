@@ -41,10 +41,12 @@ export interface FillLoginDeps {
    */
   isLoading?(): boolean;
   /**
-   * Called with the password right before it is typed, so main can scrub it from a checkpoint journal.
+   * Called with the password and the origins it may show up on (the tab's exact origin and its www / bare-domain twin:
+   * the controller compares origins exactly, a saved login matches both) right before it is typed, so main can scrub it from a
+   * checkpoint journal and tell the controller to hide it (snapshot, screenshots, results, trace).
    * Never called for the username. The value stays in main.
    */
-  registerTypedSecret?(value: string): void;
+  registerTypedSecret?(value: string, origins: string[]): void;
   /** Test seam: waits between submit checks. Default is a real timer. */
   sleep?(ms: number): Promise<void>;
 }
@@ -335,6 +337,19 @@ export function formFingerprint(elements: SnapshotElement[], text: string): stri
   ]);
 }
 
+/** The tab's exact origin plus its www / bare-domain twin; the normalized login origin when the URL does not parse. */
+export function secretOrigins(url: string | null, fallback: string): string[] {
+  try {
+    const u = new URL(url ?? "");
+    if (u.protocol !== "http:" && u.protocol !== "https:") return [fallback];
+    const twin = new URL(u.origin);
+    twin.hostname = u.hostname.startsWith("www.") ? u.hostname.slice(4) : `www.${u.hostname}`;
+    return [u.origin, twin.origin];
+  } catch {
+    return [fallback];
+  }
+}
+
 const originOf = (url: string | null): string | null => (url === null ? null : normalizeOrigin(url));
 
 /** origin + pathname: a query or hash change (/login?error=1) is not a navigation. */
@@ -433,7 +448,7 @@ export async function fillLogin(rawArgs: unknown, deps: FillLoginDeps): Promise<
     if (originOf(currentUrl()) !== origin) return false;
     try {
       // Before the keystrokes: the journal records the step even if perform later errors.
-      if (kind === "password") deps.registerTypedSecret?.(text);
+      if (kind === "password") deps.registerTypedSecret?.(text, secretOrigins(currentUrl(), origin));
       const res = await deps.controller.perform({ operation: "TYPE_TEXT", index, text, snapshotId: id });
       if ("error" in res) return false;
     } catch {
