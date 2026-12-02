@@ -98,3 +98,29 @@ export function cleanupBrowseAgentTest(restoreHandlers: () => void): void {
   vi.unstubAllGlobals();
   useBrowseAgentPhaseStore.setState({ phases: {} });
 }
+
+// Shared arrange for the replay cache suites (replay/__tests__, browseAgentReplay.test.ts).
+
+/** A recording as the store keeps it; `key` is filled by the test. */
+export function replayRecordingOf(
+  actions: import("../replay/types").ReplayAction[],
+  overrides: Partial<import("../replay/types").ReplayRecording> = {},
+): import("../replay/types").ReplayRecording {
+  return { key: "k", goal: "g", createdAt: 1, lastUsedAt: 1, uses: 0, actions, partial: false, finalChecks: [], ...overrides };
+}
+
+const OK_ASSERT = { ok: true, passed: true, results: [{ check: { type: "text", text: "x" }, passed: true }] };
+
+/** A bridge for replays: every call succeeds (an assert passes, a snapshot holds one button "Go") unless overridden. */
+export function replayBridge(overrides: Record<string, unknown> = {}) {
+  return {
+    open: vi.fn(async (_a: Record<string, unknown>) => ({ ok: true })),
+    act: vi.fn(async (_a: Record<string, unknown>) => ({ ok: true })),
+    snapshot: vi.fn(async () => ({ snapshotId: "s1", elements: [{ index: 0, tag: "button", label: "Go" }] })),
+    assert: vi.fn(async (_a: Record<string, unknown>) => OK_ASSERT),
+    ...overrides,
+  };
+}
+
+/** Options that make a replay instant: no real waiting. */
+export const INSTANT = { sleep: async () => undefined, waitMs: 0 };

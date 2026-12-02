@@ -38,6 +38,8 @@ import {
   type QaJudgePage,
   type QaJudgeResult,
   type BrowseAgentResult,
+  type BrowseTrace,
+  type QaResult,
 } from "@sideform/browser-agent/agent/session";
 import { executeBrowseTool } from "@sideform/browser-agent/agent/execute";
 import { parsePageFixture, type FixtureNetworkRule } from "@sideform/browser-agent/fixture";
@@ -60,6 +62,11 @@ import { canSaveBrowseTrace, saveBrowseTrace } from "@/lib/browseTraces";
 import { traceLinkHref } from "@/lib/traceOpener";
 import { useBrowseAgentPhaseStore } from "@/store/browseAgentPhaseStore";
 import { checkpointForModel, useBrowseCheckpointStore } from "@/store/browseCheckpointStore";
+import { replayKey } from "@/lib/tools/browser/replay/key";
+import { buildRecording, replayableCheck } from "@/lib/tools/browser/replay/recording";
+import { attemptReplay, mergeChecks, replayBudget, type HandoffKind, type ReplayBridge } from "@/lib/tools/browser/replay/replayer";
+import { getRecording, isReplayEnabled, putRecording, removeRecording, touchRecording } from "@/lib/tools/browser/replay/store";
+import type { ReplayAction } from "@/lib/tools/browser/replay/types";
 
 /**
  * browse_agent — runs a browse-only sub-agent as a nested, headless chat
@@ -103,6 +110,10 @@ export type { BrowseAgentStatus } from "@sideform/browser-agent/agent/session";
 const NESTED_ID_MAX_CHARS = 200;
 /** A normal tool (callable repeatedly: two-step sign-in), allowed only when the bridge the run uses has it. */
 const FILL_LOGIN_TOOL = "browse_fill_login";
+const REPLAY_REASON = "Replayed a recorded passing run";
+const REPLAY_ANSWER = "Replayed a recorded passing run: its steps ran again and every check passed. No model calls were made.";
+const REPLAY_HANDOFF_NOTE = (steps: number) =>
+  `A recorded run replayed the first ${steps} steps; continue from the current page (take a fresh snapshot first).`;
 /**
  * Bound of one recorder journal call (default 15 s). Raised so a capture queued
  * behind a slow in-flight act at the deadline still has a chance; the cloud
@@ -631,6 +642,20 @@ const runBrowseAgentBody = async (
   }
   const reproOn = !!traceRecorder;
 
+  // Replay cache (spec 2026-12-02-replay-extract-secrets-design.md, part 1): only a fresh QA scenario with a trace,
+  // a bridge that can assert and snapshot, and the setting on.
+  const replayKeyValue =
+    qaOn && !args.resume && !!traceRecorder && assertAllowed && typeof bridge?.snapshot === "function" && isReplayEnabled()
+      ? await replayKey({ goal, url: url || undefined, setup: args.setup, checks: args.checks })
+      : undefined;
+  const replayRecording = replayKeyValue ? getRecording(replayKeyValue) : undefined;
+  /** What the result's `replay` field says (small by design); read when the result is built. */
+  let replayField: Record<string, unknown> | undefined;
+  /** Actions the replay ran before the live run took over; a healed recording starts with them. */
+  let replayPrefix: ReplayAction[] = [];
+  /** Why the replay handed off (only a page mismatch makes the recording stale). */
+  let replayHandoffKind: HandoffKind | undefined;
+
   const flushReserve = traceRecorder && typeof bridge?.requests === "function" ? TRACE_FLUSH_RESERVE_MS : 0;
 
   const parentSessionId = context?.sessionId;
@@ -648,9 +673,10 @@ const runBrowseAgentBody = async (
   // Lazy: useDesignChat imports toolRegistry, which imports this module.
   const { executeToolCall } = await import("@/hooks/useDesignChat");
 
-  const session = createBrowseAgentSession({
+  // Built again after a replay that handed off (no-setup path), with the deadline that is left.
+  const makeSession = (sessionDeadlineMs: number | undefined) => createBrowseAgentSession({
     signal: context?.signal,
-    ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+    ...(sessionDeadlineMs !== undefined ? { deadlineMs: sessionDeadlineMs } : {}),
     extraTools: {
       ...(loginAllowed ? { [FILL_LOGIN_TOOL]: {} } : {}),
       // qa_verdict is single-use and ends the run; qa_assert is neither (no hooks).
@@ -690,6 +716,7 @@ const runBrowseAgentBody = async (
       }
     },
   });
+  let session = makeSession(deadlineMs);
 
   const chat: Chat<UIMessage> = new Chat<UIMessage>({
     id: nestedChatId(parentSessionId, context?.toolCallId),
@@ -811,6 +838,73 @@ const runBrowseAgentBody = async (
     await takeFinalFrame(result);
     await traceRecorder.flush();
   };
+  /** Tries the recording. Done: the replayed result and its qa. Not done: the live run goes on (`resumeNote` when it starts mid-way). */
+  const tryReplay = async (replaySignal: AbortSignal | undefined, spentMs = 0) => {
+    if (!replayRecording || !replayKeyValue || !bridge) return { done: false as const, resumeAt: 0, note: "" };
+    const sink = createStepRecorder();
+    // The replay spends the run's own budget, at most a third of what the run has left (`spentMs` of it is gone
+    // already: the setup), actions and final checks together; the live run that takes over keeps the rest.
+    const start = Date.now();
+    const { totalMs, finalMs } = replayBudget((deadlineMs ?? BROWSE_AGENT_DEADLINE_MS) - spentMs);
+    const endAt = start + totalMs;
+    const attempt = await attemptReplay(
+      bridge as ReplayBridge,
+      replayRecording,
+      finalChecks,
+      (checks) => runFinalChecks(bridge, checks, sink, Math.min(QA_FINAL_CHECKS_TIMEOUT_MS, Math.max(1_000, endAt - Date.now()))),
+      { signal: replaySignal, deadlineAt: endAt - finalMs },
+    );
+    if (attempt.done) {
+      touchRecording(replayKeyValue);
+      replayField = { used: true, steps: attempt.steps };
+      const base = { outcome: "passed" as const, verdict: "pass" as const, reason: REPLAY_REASON, steps: [] };
+      const qa = applyFinalChecks({ ...base, ...sink.extras() }, attempt.checkResults);
+      const result: BrowseAgentResult = { status: "done", answer: REPLAY_ANSWER, steps: attempt.steps };
+      return { done: true as const, result, qa };
+    }
+    replayPrefix = replayRecording.actions.slice(0, attempt.step);
+    replayField = { used: false, handoff: { step: attempt.step, reason: attempt.reason } };
+    replayHandoffKind = attempt.kind;
+    const note = attempt.step > 0 ? `\n\n${REPLAY_HANDOFF_NOTE(attempt.step)}` : "";
+    return { done: false as const, resumeAt: attempt.step, note };
+  };
+  /** A replayed run's qa: the same last frame and trace drain as a live QA run, no judge. */
+  const finishReplayQa = async (result: BrowseAgentResult, qa: QaResult) => {
+    await takeFinalFrame(result);
+    await traceRecorder?.flush();
+    return qa;
+  };
+  /** A passed live run (healed or fresh) becomes the recording for this key; never throws. */
+  const saveRecording = (trace: BrowseTrace | undefined, finalQa: Awaited<ReturnType<typeof buildQa>>, liveStatus: BrowseAgentResult["status"]) => {
+    let stored = false;
+    try {
+      stored = trySave(trace, finalQa);
+    } catch {
+      // A recording is a bonus: it never changes the result.
+    }
+    // The replay handed off because the page no longer fits it, and nothing healed it: the stale recording goes.
+    // Not for a stop, a timeout or a step limit of the live run (they say nothing about the recording), nor when the
+    // judge doubted a run whose own checks passed.
+    const judge = (finalQa as { judge?: { verdict?: string } } | undefined)?.judge;
+    const judged = judge !== undefined && judge.verdict !== undefined && judge.verdict !== "pass";
+    if (!stored && replayKeyValue && replayHandoffKind === "mismatch" && liveStatus === "done" && !judged && !signal?.aborted) removeRecording(replayKeyValue);
+  };
+  const trySave = (trace: BrowseTrace | undefined, finalQa: Awaited<ReturnType<typeof buildQa>>): boolean => {
+    if (!replayKeyValue || !trace || !recorder || replayField?.used === true) return false;
+    if (finalQa?.outcome !== "passed" || !(finalQa.checks ?? []).some((c) => c.passed)) return false;
+    const agentChecks = recorder.lastAgentCall().filter((r) => r.passed).map((r) => replayableCheck(r.check));
+    const own = (finalChecks ?? []).map((c) => replayableCheck(c));
+    const rec = buildRecording({
+      key: replayKeyValue,
+      goal,
+      steps: trace.steps,
+      prefix: replayPrefix,
+      finalChecks: mergeChecks(agentChecks.filter((c): c is QaCheck => !!c), own.filter((c): c is QaCheck => !!c)),
+    });
+    if (!rec) return false;
+    putRecording(rec);
+    return true;
+  };
   const buildQa = async (result: BrowseAgentResult) => {
     if (!recorder) return undefined;
     await takeFinalFrame(result);
@@ -906,30 +1000,37 @@ const runBrowseAgentBody = async (
   ): RunOutcome =>
     async () => {
       const finalQa = withUnmatchedMocks(settleJudge ? await settleJudge() : qa);
-      const saved = traceRecorder && await saveBrowseTrace(
-        traceRecorder.finish({
-          status: result.status,
-          ...(typeof result.answer === "string" ? { answer: result.answer } : {}),
-          ...(typeof result.error === "string" ? { error: result.error } : {}),
-          ...(finalQa ? { qa: finalQa } : {}),
-        }),
-        { outerEnd, signal },
-      );
-      return toJson(result, saved ? { ...extra, trace: { ...saved, href: traceLinkHref(saved.id, saved.source) } } : extra, checkpoint, finalQa);
+      const finished = traceRecorder?.finish({
+        status: result.status,
+        ...(typeof result.answer === "string" ? { answer: result.answer } : {}),
+        ...(typeof result.error === "string" ? { error: result.error } : {}),
+        ...(finalQa ? { qa: finalQa } : {}),
+      });
+      saveRecording(finished, finalQa, result.status);
+      const saved = finished && await saveBrowseTrace(finished, { outerEnd, signal });
+      const withReplay = replayField ? { ...extra, replay: replayField } : extra;
+      return toJson(result, saved ? { ...withReplay, trace: { ...saved, href: traceLinkHref(saved.id, saved.source) } } : withReplay, checkpoint, finalQa);
     };
 
   if (!hasSetup && !hasResume) {
     const cp = openCheckpoint(true);
     try {
       await cp.begin();
-      const result = await session.run(
-        goal,
-        driver,
-        { url: url || undefined, toolCallId },
-      );
+      // Outside session.run, so outside its deadline: what the replay spent is taken off the run's deadline.
+      const replayStart = Date.now();
+      const replayed = await tryReplay(context?.signal);
+      if (!replayed.done && replayField) session = makeSession(Math.max(1, (deadlineMs ?? BROWSE_AGENT_DEADLINE_MS) - (Date.now() - replayStart)));
+      const result = replayed.done
+        ? replayed.result
+        : await session.run(
+            goal + replayed.note,
+            driver,
+            // A replay that got past its first action left the page open: the live run goes on from it.
+            { url: replayed.resumeAt > 0 ? undefined : url || undefined, toolCallId },
+          );
       await finishTraceCapture(result);
-      const qa = await buildQa(result);
-      const settleJudge = await startJudge(qa);
+      const qa = replayed.done ? await finishReplayQa(result, replayed.qa) : await buildQa(result);
+      const settleJudge = replayed.done ? undefined : await startJudge(qa);
       const checkpoint = await finishCheckpoint(cp, result);
       return finishJson(result, {}, checkpoint, qa, settleJudge);
     } finally {
@@ -1012,17 +1113,30 @@ const runBrowseAgentBody = async (
   const releaseFixture = async () => void (await fs?.release());
   try {
     await cp.begin();
-    const result = await session.run(goal, driver, {
+    const baseSetup =
+      fs?.setup ??
+      (async () => {
+        throw new SetupError("validate", parsed.ok ? "" : parsed.error);
+      });
+    // The replay runs right after the setup, inside it: a full pass ends the session before the model is asked.
+    let replayedRun: Awaited<ReturnType<typeof tryReplay>> & { done: true } | undefined;
+    const liveResult = await session.run(goal, driver, {
       toolCallId,
-      setup:
-        fs?.setup ??
-        (async () => {
-          throw new SetupError("validate", parsed.ok ? "" : parsed.error);
-        }),
+      setup: async (ctx) => {
+        const setupStart = Date.now();
+        const text = await baseSetup(ctx);
+        const attempt = await tryReplay(ctx.signal, Date.now() - setupStart);
+        if (attempt.done) {
+          replayedRun = attempt;
+          throw new SetupError("replay", "replayed a recorded run");
+        }
+        return text + attempt.note;
+      },
     });
+    const result = replayedRun ? replayedRun.result : liveResult;
     await finishTraceCapture(result);
-    const qa = await buildQa(result);
-    const settleJudge = await startJudge(qa);
+    const qa = replayedRun ? await finishReplayQa(result, replayedRun.qa) : await buildQa(result);
+    const settleJudge = replayedRun ? undefined : await startJudge(qa);
     const checkpoint = await finishCheckpoint(cp, result, releaseFixture);
     return finishJson(result, setupApplied ? { setupApplied: true } : {}, checkpoint, qa, settleJudge);
   } finally {

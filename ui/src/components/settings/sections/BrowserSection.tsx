@@ -1,9 +1,11 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { useT, type MessageKey } from "@/i18n";
+import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { getTraceMode, setTraceMode, subscribeTraceMode, type TraceMode } from "@/lib/browseTracePref";
+import { clearRecordings, countRecordings, isReplayEnabled, setReplayEnabled, subscribeReplay } from "@/lib/tools/browser/replay/store";
 import { getDesktopBrowserSettings, hasDesktopBrowserSettings, setDesktopBrowserSettings } from "@/lib/desktopBrowserSettings";
 
 import { SettingsGroup, SettingsSection } from "../SettingsSection";
@@ -74,11 +76,28 @@ function TraceRow() {
   );
 }
 
+function ReplayRow() {
+  const t = useT();
+  const enabled = useSyncExternalStore(subscribeReplay, isReplayEnabled, () => true);
+  const count = useSyncExternalStore(subscribeReplay, countRecordings, () => 0);
+  return (
+    <SettingsGroup inline title={t("settings.browser.replay.title")} description={t("settings.browser.replay.description")}>
+      <div className="flex items-center gap-3">
+        <Button type="button" variant="outline" size="sm" disabled={count === 0} onClick={clearRecordings}>
+          {t("settings.browser.replay.clear", { count })}
+        </Button>
+        <Switch aria-label={t("settings.browser.replay.title")} checked={enabled} onCheckedChange={setReplayEnabled} />
+      </div>
+    </SettingsGroup>
+  );
+}
+
 export function BrowserSection() {
   const t = useT();
   return (
     <SettingsSection title={t("settings.nav.browser")}>
       <TraceRow />
+      <ReplayRow />
       {hasDesktopBrowserSettings() && <AdBlockRow />}
     </SettingsSection>
   );

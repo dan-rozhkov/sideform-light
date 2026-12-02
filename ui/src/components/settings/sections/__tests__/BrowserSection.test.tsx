@@ -2,9 +2,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BrowserSection } from "../BrowserSection";
+import { putRecording } from "@/lib/tools/browser/replay/store";
+import { replayRecordingOf } from "@/lib/tools/browser/__tests__/helpers";
 
 const ADS = "Block ads and trackers";
 const TRACES = "Record traces";
+const REPLAY = "Replay passed QA runs without the model";
 
 const setBridge = (browserSettings?: unknown) => {
   (window as { penDesktop?: unknown }).penDesktop = browserSettings ? { browserSettings } : {};
@@ -20,7 +23,7 @@ describe("BrowserSection", () => {
   it("shows the trace select, default 'QA tests, MCP and scheduled tasks', without the browserSettings bridge", () => {
     setBridge();
     render(<BrowserSection />);
-    expect(screen.queryAllByRole("switch")).toHaveLength(0);
+    expect(screen.queryAllByRole("switch")).toHaveLength(1);
     expect(screen.getByRole("combobox", { name: TRACES }).textContent).toContain("QA tests, MCP and scheduled tasks");
   });
 
@@ -46,7 +49,7 @@ describe("BrowserSection", () => {
     setBridge({ get: vi.fn().mockResolvedValue({ adBlock: true }), set: vi.fn() });
     render(<BrowserSection />);
     await waitFor(() => expect(screen.getByRole("switch", { name: ADS }).getAttribute("aria-checked")).toBe("true"));
-    expect(screen.getAllByRole("switch")).toHaveLength(1);
+    expect(screen.getAllByRole("switch")).toHaveLength(2);
     expect(screen.getByRole("combobox", { name: TRACES })).toBeTruthy();
   });
 
@@ -76,5 +79,28 @@ describe("BrowserSection", () => {
     fireEvent.click(screen.getByRole("switch", { name: ADS }));
     await waitFor(() => expect(set).toHaveBeenCalledWith({ adBlock: false }));
     await waitFor(() => expect(screen.getByRole("switch", { name: ADS }).getAttribute("aria-checked")).toBe("true"));
+  });
+
+  it("replay switch: on by default, 'off' in localStorage when turned off, and back on", () => {
+    setBridge();
+    render(<BrowserSection />);
+    const toggle = screen.getByRole("switch", { name: REPLAY });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(toggle);
+    expect(localStorage.getItem("pen.browseReplayEnabled")).toBe("off");
+    expect(screen.getByRole("switch", { name: REPLAY }).getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(screen.getByRole("switch", { name: REPLAY }));
+    expect(localStorage.getItem("pen.browseReplayEnabled")).toBeNull();
+  });
+
+  it("clear recordings shows the count, is disabled at 0, and empties the store", () => {
+    setBridge();
+    const now = Date.now();
+    putRecording(replayRecordingOf([{ op: "reload" }], { key: "a", lastUsedAt: now }));
+    putRecording(replayRecordingOf([{ op: "reload" }], { key: "b", lastUsedAt: now }));
+    render(<BrowserSection />);
+    fireEvent.click(screen.getByRole("button", { name: "Clear recordings (2)" }));
+    expect(localStorage.getItem("pen.browseReplay.v1")).toBeNull();
+    expect((screen.getByRole("button", { name: "Clear recordings (0)" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
