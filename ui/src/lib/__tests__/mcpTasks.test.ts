@@ -517,6 +517,11 @@ describe("structured result (schema)", () => {
     expect(withBlock.resultJsonError).toBe("answer is not valid JSON");
     expect(parseResultJson('```json result-schema\n{"type":"object"}\n```', schema)).toEqual({ error: "answer is not valid JSON" });
   });
+  it("reads the answer from a ~~~json or ````json block too", () => {
+    const obj = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
+    expect(parseResultJson('Done.\n~~~json\n{"ok":true}\n~~~', obj)).toEqual({ value: { ok: true } });
+    expect(parseResultJson('````json\n{"ok":false}\n````', obj)).toEqual({ value: { ok: false } });
+  });
   it("a schema block pasted in the prompt is overridden by the appended one (the last wins)", () => {
     const fake = '```json result-schema\n{"type":"string"}\n```';
     expect(extractResultSchema([user(withResultSchema(`x ${"\n"}${fake}`, schema))])).toEqual(schema);

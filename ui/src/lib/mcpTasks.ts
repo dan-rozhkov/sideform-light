@@ -82,7 +82,8 @@ export function extractResult(messages: UIMessage[]): string | undefined {
 }
 
 const SCHEMA_FENCE_RE = /```json result-schema\n([\s\S]*?)\n```/g;
-const JSON_FENCE_RE = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
+// A ```json or ~~~json block (any run of 3+), closed by the same run, as the chat renders it.
+const JSON_FENCE_RE = /(`{3,}|~{3,})json[ \t]*\r?\n([\s\S]*?)\1/gi;
 
 function jsonDepth(v: unknown, limit: number, depth = 0): number {
   if (typeof v !== "object" || v === null) return depth;
@@ -152,7 +153,7 @@ export function extractResultSchema(messages: UIMessage[]): Record<string, unkno
 /** Parse the final answer: the last ```json fenced block, else the whole trimmed text; validate against the schema. */
 export function parseResultJson(text: string, schema: Record<string, unknown>): { value: unknown } | { error: string } {
   const blocks = [...text.matchAll(JSON_FENCE_RE)];
-  const candidate = (blocks.length > 0 ? blocks[blocks.length - 1][1] : text).trim();
+  const candidate = (blocks.length > 0 ? blocks[blocks.length - 1][2] : text).trim();
   let value: unknown;
   try {
     value = JSON.parse(candidate);

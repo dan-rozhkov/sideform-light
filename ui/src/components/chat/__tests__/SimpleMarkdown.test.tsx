@@ -50,4 +50,42 @@ describe("SimpleMarkdown fences", () => {
   it("does not close a block on a fence line with a language", { timeout: 2000 }, () => {
     expect(codeBlocks("```md\n```ts\nx\n```")).toEqual(["```ts\nx"]);
   });
+
+  it("supports tilde fences", { timeout: 2000 }, () => {
+    expect(codeBlocks("~~~python\nprint(1)\n~~~")).toEqual(["print(1)"]);
+  });
+
+  it("nests a shorter fence inside a longer one", { timeout: 2000 }, () => {
+    expect(codeBlocks("````md\n```js\ncode\n```\n````")).toEqual(["```js\ncode\n```"]);
+  });
+
+  it("does not close on a shorter run", { timeout: 2000 }, () => {
+    expect(codeBlocks("````\na\n```\nb\n````")).toEqual(["a\n```\nb"]);
+  });
+
+  it("does not close a tilde fence with backticks or vice versa", { timeout: 2000 }, () => {
+    expect(codeBlocks("~~~\na\n```\nb\n~~~")).toEqual(["a\n```\nb"]);
+    expect(codeBlocks("```\na\n~~~\nb\n```")).toEqual(["a\n~~~\nb"]);
+  });
+
+  it("strips the opening indent from content", { timeout: 2000 }, () => {
+    expect(codeBlocks("  ```\n  x\n   y\n x\n  ```")).toEqual(["x\n y\nx"]);
+  });
+
+  it("does not treat a 4-space indented line as a fence", { timeout: 2000 }, () => {
+    expect(codeBlocks("    ```")).toEqual([]);
+    expect(codeBlocks("```\na\n    ```\nb\n```")).toEqual(["a\n    ```\nb"]);
+  });
+
+  it("allows backticks in a tilde fence info string", { timeout: 2000 }, () => {
+    expect(codeBlocks("~~~ `weird` info\nx\n~~~")).toEqual(["x"]);
+  });
+
+  it("does not close on a fence line with trailing text", { timeout: 2000 }, () => {
+    expect(codeBlocks("```\na\n``` b\n```")).toEqual(["a\n``` b"]);
+  });
+
+  it("drops Windows line endings from code", { timeout: 2000 }, () => {
+    expect(codeBlocks("```\r\na\r\nb\r\n```")).toEqual(["a\nb"]);
+  });
 });
