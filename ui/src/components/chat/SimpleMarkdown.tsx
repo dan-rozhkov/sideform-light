@@ -11,25 +11,32 @@ interface Block {
   text: string;
 }
 
+// An opening fence: ``` and an info string without backticks (CommonMark). A closing fence: bare ```.
+const FENCE_OPEN = /^```([^`]*)$/;
+const FENCE_CLOSE = /^```\s*$/;
+
 function parseBlocks(src: string): Block[] {
   const blocks: Block[] = [];
   const lines = src.split("\n");
   let i = 0;
   while (i < lines.length) {
-    const fence = lines[i].match(/^```(\w*)$/);
+    const fence = lines[i].match(FENCE_OPEN);
     if (fence) {
-      const lang = fence[1] || undefined;
+      // The language is the first word of the info string ("```json result-schema" -> json).
+      const lang = fence[1].trim().split(/\s+/)[0] || undefined;
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].startsWith("```")) {
+      while (i < lines.length && !FENCE_CLOSE.test(lines[i])) {
         codeLines.push(lines[i]);
         i++;
       }
       if (i < lines.length) i++; // skip closing ```
       blocks.push({ type: "code", lang, text: codeLines.join("\n") });
     } else {
-      const textLines: string[] = [];
-      while (i < lines.length && !lines[i].match(/^```/)) {
+      // The first line is always taken, so `i` advances on every pass even when the line
+      // starts with ``` but is not a fence ("```npm i``` then restart").
+      const textLines: string[] = [lines[i++]];
+      while (i < lines.length && !FENCE_OPEN.test(lines[i])) {
         textLines.push(lines[i]);
         i++;
       }
